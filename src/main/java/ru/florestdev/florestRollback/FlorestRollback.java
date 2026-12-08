@@ -13,6 +13,7 @@ import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Container;
+import org.bukkit.block.DoubleChest;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -27,6 +28,7 @@ import org.bukkit.event.block.*;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.hanging.HangingBreakEvent;
 import org.bukkit.event.hanging.HangingPlaceEvent;
 import org.bukkit.event.inventory.*;
@@ -54,7 +56,6 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
 
     private HikariDataSource dataSource;
 
-    // ==================== ОЧЕРЕДЬ ====================
     private final ConcurrentLinkedQueue<LogEntry> logQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger queueSize = new AtomicInteger(0);
     private final AtomicBoolean isFlushing = new AtomicBoolean(false);
@@ -63,34 +64,26 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
     private static final int MAX_QUEUE = 2_000_000;
     private static final int BATCH_SIZE = 5_000;
 
-    // WAL
     private final Object walLock = new Object();
     private Path walPath;
     private BufferedWriter walWriter;
+    private volatile long lastOverflowWarnMs = 0L;
 
-    // WorldEdit
-    private final ThreadLocal<List<LogEntry>> batchBuffer = ThreadLocal.withInitial(ArrayList::new);
-    private final AtomicInteger worldEditBatchDepth = new AtomicInteger(0);
-    private final AtomicInteger worldEditTotalLogged = new AtomicInteger(0);
+    private final ConcurrentLinkedQueue<LogEntry> weQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger weBatchCount = new AtomicInteger(0);
 
-    // Инспекторы
-    private final Set<UUID> inspectors = Collections.synchronizedSet(new HashSet<>());
+    private final Set<UUID> inspectors = ConcurrentHashMap.newKeySet();
 
-    // Статистика
     private final AtomicLong totalLoggedBlocks = new AtomicLong(0);
     private final AtomicLong totalRolledBackBlocks = new AtomicLong(0);
 
-    // Кэш BlockData
     private final Map<String, BlockData> blockDataCache = new ConcurrentHashMap<>();
-
-    // Открытые контейнеры
     private final Map<UUID, ContainerSession> openContainers = new ConcurrentHashMap<>();
 
     public static FlorestRollback getInstance() {
         return instance;
     }
 
-    // ==================== ЖИЗНЕННЫЙ ЦИКЛ ====================
     @Override
     public void onEnable() {
         instance = this;
@@ -106,36 +99,39 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         try {
             WorldEdit.getInstance().getEventBus().register(this);
         } catch (Throwable ignored) {
-            getLogger().warning("WorldEdit не найден — интеграция отключена");
+            getLogger().warning("WorldEdit не найден - интеграция отключена");
         }
 
-        Bukkit.getAsyncScheduler().runAtFixedRate(this, (task) -> flushQueueSafe(),
+        Bukkit.getAsyncScheduler().runAtFixedRate(this, task -> flushQueueSafe(),
                 1, 2, TimeUnit.SECONDS);
 
-        Bukkit.getAsyncScheduler().runAtFixedRate(this, (task) -> {
+        Bukkit.getAsyncScheduler().runAtFixedRate(this, task -> {
             long days = getConfig().getLong("logging.purge-after-days", 30);
             executePurge(TimeUnit.DAYS.toMillis(days));
         }, 1, 24, TimeUnit.HOURS);
 
-        Bukkit.getAsyncScheduler().runAtFixedRate(this, (task) -> {
+        Bukkit.getAsyncScheduler().runAtFixedRate(this, task -> {
             if (queueSize.get() > MAX_QUEUE * 0.9) {
-                getLogger().warning("⚠️ Очередь почти переполнена: " + queueSize.get() + " / " + MAX_QUEUE);
+                getLogger().warning("Очередь почти переполнена: " + queueSize.get() + " / " + MAX_QUEUE);
             }
         }, 1, 1, TimeUnit.MINUTES);
 
-        getLogger().info("✓ FlorestRollback успешно загружен!");
+        getLogger().info("FlorestRollback загружен");
     }
 
     @Override
     public void onDisable() {
         getLogger().info("Выключение плагина, финальный сброс очереди...");
+        Bukkit.getAsyncScheduler().cancelTasks(this);
+        drainWeQueue();
         flushQueueSafe();
         closeWal();
         if (dataSource != null && !dataSource.isClosed()) dataSource.close();
-        getLogger().info("✓ FlorestRollback выключен");
+        openContainers.clear();
+        inspectors.clear();
+        getLogger().info("FlorestRollback выключен");
     }
 
-    // ==================== БД ====================
     private void setupDatabase() {
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl("jdbc:sqlite:" + getDataFolder() + "/" +
@@ -154,19 +150,19 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
             st.execute("CREATE INDEX IF NOT EXISTS idx_coords ON logs(x, y, z, world);");
             st.execute("CREATE INDEX IF NOT EXISTS idx_time ON logs(time);");
             st.execute("PRAGMA journal_mode=WAL;");
+            st.execute("PRAGMA busy_timeout=5000;");
             st.execute("PRAGMA journal_size_limit = 67108864;");
             st.execute("PRAGMA cache_size = -524288;");
-            st.execute("PRAGMA synchronous = OFF;");
+            st.execute("PRAGMA synchronous = NORMAL;");
             st.execute("PRAGMA temp_store=MEMORY;");
             st.execute("PRAGMA mmap_size=30000000000;");
             st.execute("PRAGMA page_size=4096;");
-            getLogger().info("✓ База данных инициализирована");
+            getLogger().info("База данных инициализирована");
         } catch (SQLException e) {
-            getLogger().log(Level.SEVERE, "❌ Ошибка инициализации БД", e);
+            getLogger().log(Level.SEVERE, "Ошибка инициализации БД", e);
         }
     }
 
-    // ==================== WAL ====================
     private void setupWal() {
         try {
             Files.createDirectories(getDataFolder().toPath());
@@ -174,7 +170,7 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
             walWriter = new BufferedWriter(new FileWriter(walPath.toFile(), true));
             restoreFromWal();
         } catch (IOException e) {
-            getLogger().log(Level.SEVERE, "❌ Не удалось инициализировать WAL", e);
+            getLogger().log(Level.SEVERE, "Не удалось инициализировать WAL", e);
         }
     }
 
@@ -193,11 +189,11 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                 }
             }
             if (restored > 0) {
-                getLogger().info("📼 Восстановлено из WAL: " + restored + " записей");
+                getLogger().info("Восстановлено из WAL: " + restored + " записей");
             }
             Files.write(walPath, new byte[0]);
         } catch (IOException e) {
-            getLogger().log(Level.SEVERE, "❌ Ошибка восстановления из WAL", e);
+            getLogger().log(Level.SEVERE, "Ошибка восстановления из WAL", e);
         }
     }
 
@@ -208,30 +204,29 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                 walWriter.write('\n');
                 walWriter.flush();
             } catch (IOException ex) {
-                getLogger().log(Level.SEVERE, "❌ Ошибка записи в WAL", ex);
+                getLogger().log(Level.SEVERE, "Ошибка записи в WAL", ex);
             }
         }
     }
 
-    /**
-     * Перезаписывает WAL только актуальными (ещё не сброшенными) записями.
-     * Вызывается после успешного коммита в БД.
-     */
     private void rewriteWal() {
         synchronized (walLock) {
             try {
                 if (walWriter != null) walWriter.close();
-                List<LogEntry> remaining = new ArrayList<>(logQueue);
+                List<String> remaining = new ArrayList<>();
+                for (LogEntry e : logQueue) {
+                    remaining.add(e.toWal());
+                }
                 try (BufferedWriter w = new BufferedWriter(new FileWriter(walPath.toFile(), false))) {
-                    for (LogEntry e : remaining) {
-                        w.write(e.toWal());
+                    for (String line : remaining) {
+                        w.write(line);
                         w.write('\n');
                     }
                     w.flush();
                 }
                 walWriter = new BufferedWriter(new FileWriter(walPath.toFile(), true));
             } catch (IOException ex) {
-                getLogger().log(Level.SEVERE, "❌ Ошибка перезаписи WAL", ex);
+                getLogger().log(Level.SEVERE, "Ошибка перезаписи WAL", ex);
             }
         }
     }
@@ -244,39 +239,24 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         }
     }
 
-    // ==================== ПУБЛИЧНЫЙ API ====================
     public void addLog(String name, String world, int x, int y, int z, String ob, String nb) {
         if (ob == null || nb == null) return;
         if (ob.equals(nb)) return;
 
-        LogEntry entry = new LogEntry(name, world, x, y, z, ob, nb, System.currentTimeMillis());
-
-        if (worldEditBatchDepth.get() > 0) {
-            batchBuffer.get().add(entry);
-            worldEditTotalLogged.incrementAndGet();
-            return;
-        }
-
-        enqueue(entry);
+        enqueue(new LogEntry(name, world, x, y, z, ob, nb, System.currentTimeMillis()));
     }
 
     private void enqueue(LogEntry entry) {
         appendToWal(entry);
 
         if (queueSize.get() >= MAX_QUEUE) {
-            getLogger().warning("⚠️ Переполнение очереди, принудительный сброс...");
-            flushQueueSafe();
-
-            int attempts = 0;
-            while (queueSize.get() >= MAX_QUEUE && attempts < 200) {
-                try { Thread.sleep(50); } catch (InterruptedException ignored) {}
-                attempts++;
+            long now = System.currentTimeMillis();
+            if (now - lastOverflowWarnMs > 5000) {
+                lastOverflowWarnMs = now;
+                getLogger().warning("Очередь переполнена, запуск фонового сброса; запись сохранена в WAL");
             }
-
-            if (queueSize.get() >= MAX_QUEUE) {
-                getLogger().severe("❌ Не удалось сбросить очередь! Лог сохранён только в WAL: " + entry);
-                return;
-            }
+            Bukkit.getAsyncScheduler().runNow(this, task -> flushQueueSafe());
+            return;
         }
 
         logQueue.add(entry);
@@ -306,18 +286,14 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
     }
 
     public void forceFlush() {
+        drainWeQueue();
         flushQueueSafe();
-        int attempts = 0;
-        while (isFlushing.get() && attempts < 100) {
-            try { Thread.sleep(10); attempts++; } catch (InterruptedException ignored) {}
-        }
     }
 
     public int getQueueSize() { return queueSize.get(); }
     public long getTotalLoggedBlocks() { return totalLoggedBlocks.get(); }
     public long getTotalRolledBackBlocks() { return totalRolledBackBlocks.get(); }
 
-    // ==================== СЕРИАЛИЗАЦИЯ ====================
     private String serializeBlock(Block block) {
         BlockData data = block.getBlockData();
         String base = data.getAsString();
@@ -347,10 +323,9 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                     return;
                 }
                 BlockData data = safeBlockData(parts[1]);
-                // Сначала ставим блок, потом восстанавливаем NBT
                 BlockState state1 = world.getBlockAt(x, y, z).getState();
                 state1.setBlockData(data);
-                state1.update(true, false); // force=true 强制覆盖，applyPhysics=false 试图抑制物理
+                state1.update(true, false);
 
                 Block block = world.getBlockAt(x, y, z);
                 BlockState state = block.getState();
@@ -453,9 +428,21 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         }
     }
 
-    // ==================== FLUSH ====================
+    private void drainWeQueue() {
+        LogEntry entry;
+        int drained = 0;
+        while ((entry = weQueue.poll()) != null) {
+            enqueue(entry);
+            drained++;
+        }
+        if (drained > 0) {
+            weBatchCount.set(0);
+        }
+    }
+
     private void flushQueueSafe() {
         try {
+            drainWeQueue();
             flushQueue();
         } catch (Throwable t) {
             getLogger().log(Level.SEVERE, "Ошибка в flushQueue", t);
@@ -493,10 +480,9 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                         }
                     }
                 } catch (SQLException ex) {
-                    getLogger().log(Level.SEVERE, "❌ Ошибка записи в БД (данные в WAL сохранены)", ex);
+                    getLogger().log(Level.SEVERE, "Ошибка записи в БД (данные в WAL сохранены)", ex);
                 }
             }
-            // После коммита перезаписываем WAL только оставшимися записями
             rewriteWal();
         } finally {
             isFlushing.set(false);
@@ -511,26 +497,23 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                     try (PreparedStatement ps = conn.prepareStatement("DELETE FROM logs WHERE time < ?")) {
                         ps.setLong(1, threshold);
                         int deleted = ps.executeUpdate();
-                        if (deleted > 0) getLogger().info("🧹 Очистка: удалено " + deleted + " записей.");
+                        if (deleted > 0) getLogger().info("Очистка: удалено " + deleted + " записей.");
                     }
                     try (Statement st = conn.createStatement()) {
                         st.execute("VACUUM;");
                     }
                 } catch (SQLException e) {
-                    getLogger().log(Level.SEVERE, "❌ Ошибка очистки БД", e);
+                    getLogger().log(Level.SEVERE, "Ошибка очистки БД", e);
                 }
             }
         });
     }
 
-    // ==================== WorldEdit ====================
     @Subscribe
     public void onEditSession(EditSessionEvent event) {
         if (event.getActor() == null) return;
         String playerName = event.getActor().getName();
         String worldName = event.getWorld().getName();
-
-        worldEditBatchDepth.incrementAndGet();
 
         event.setExtent(new AbstractDelegateExtent(event.getExtent()) {
             @Override
@@ -538,27 +521,17 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                 String oldB = getExtent().getBlock(pos).getAsString();
                 String newB = block.getAsString();
                 if (!oldB.equals(newB)) {
-                    addLog(playerName, worldName, pos.x(), pos.y(), pos.z(), oldB, newB);
+                    weQueue.add(new LogEntry(playerName, worldName, pos.x(), pos.y(), pos.z(),
+                            oldB, newB, System.currentTimeMillis()));
+                    weBatchCount.incrementAndGet();
                 }
                 return getExtent().setBlock(pos, block);
             }
         });
 
-        Bukkit.getAsyncScheduler().runDelayed(this, (task) -> {
-            if (worldEditBatchDepth.decrementAndGet() == 0) {
-                List<LogEntry> buffer = batchBuffer.get();
-                if (!buffer.isEmpty()) {
-                    for (LogEntry e : buffer) enqueue(e);
-                    getLogger().info("📦 WorldEdit операция завершена, добавлено " + buffer.size() +
-                            " логов (всего: " + worldEditTotalLogged.get() + ")");
-                    buffer.clear();
-                    worldEditTotalLogged.set(0);
-                }
-            }
-        }, 1, TimeUnit.MILLISECONDS);
+        Bukkit.getAsyncScheduler().runDelayed(this, task -> drainWeQueue(), 50, TimeUnit.MILLISECONDS);
     }
 
-    // ==================== INSPECTOR ====================
     @EventHandler(priority = EventPriority.LOWEST)
     public void onInspect(PlayerInteractEvent e) {
         if (!inspectors.contains(e.getPlayer().getUniqueId())) return;
@@ -592,10 +565,17 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                     if (!found) p.sendMessage("§cИстория пуста.");
                 } catch (SQLException ex) {
                     p.sendMessage("§cОшибка при чтении истории");
-                    ex.printStackTrace();
+                    getLogger().log(Level.WARNING, "Ошибка чтения истории блока", ex);
                 }
             }
         });
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent e) {
+        UUID id = e.getPlayer().getUniqueId();
+        inspectors.remove(id);
+        openContainers.remove(id);
     }
 
     private String stripNbt(String s) {
@@ -859,8 +839,6 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
      *     Самый ранний old_block = алмаз → откат возвращает алмаз. ✓
      */
     private void handleRollback(Player p, int radiusChunks, long timeDelta) {
-        forceFlushComplete();
-
         final World world = p.getWorld();
         final long endTime = System.currentTimeMillis();
         final long startTime = endTime - timeDelta;
@@ -868,7 +846,6 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         final int centerX = center.getBlockX();
         final int centerZ = center.getBlockZ();
 
-        // Радиус в блоках: radiusChunks * 16
         final int radiusBlocks = radiusChunks * 16;
         final int minX = centerX - radiusBlocks;
         final int maxX = centerX + radiusBlocks;
@@ -880,6 +857,7 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         p.sendMessage("§7Границы: X[" + minX + ".." + maxX + "] Z[" + minZ + ".." + maxZ + "]");
 
         Bukkit.getAsyncScheduler().runNow(this, (task) -> {
+            forceFlushComplete();
             // ВАЖНО: берём MIN(time) и old_block из этой записи.
             // В SQLite это делается через подзапрос.
             String query =
@@ -995,11 +973,8 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
     }
 
     private void forceFlushComplete() {
+        drainWeQueue();
         flushQueueSafe();
-        int attempts = 0;
-        while (isFlushing.get() && attempts < 200) {
-            try { Thread.sleep(50); attempts++; } catch (InterruptedException ignored) {}
-        }
     }
 
     private String formatTime(long millis) {
