@@ -15,9 +15,20 @@ commands:
       - fp
       - otkat
     description: Main command for inspection, rollback
-    permission: fr.use
 permissions:
-  fr.use:
-    description: Main permission
+  fr.inspect:
+    description: Inspect block history
+    default: op
+  fr.rollback:
+    description: Rollback world changes
+    default: op
+  fr.purge:
+    description: Purge old rollback logs
+    default: op
+  fr.debug:
+    description: Inspect raw block logs
+    default: op
+  fr.stats:
+    description: View rollback statistics
     default: op
 folia-supported: true
