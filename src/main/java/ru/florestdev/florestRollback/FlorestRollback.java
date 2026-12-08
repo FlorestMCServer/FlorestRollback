@@ -342,7 +342,6 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                         contents = Arrays.copyOf(contents, size);
                     }
                     targetInv.setContents(contents);
-                    container.update(true, false);
                 }
             } else {
                 applyBlockData(world, x, y, z, raw);
@@ -1001,7 +1000,42 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
 
     private void forceFlushComplete() {
         drainWeQueue();
-        flushQueueSafe();
+        synchronized (dbLock) {
+            while (!logQueue.isEmpty() || !weQueue.isEmpty()) {
+                drainWeQueue();
+                try (Connection conn = dataSource.getConnection()) {
+                    conn.setAutoCommit(false);
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "INSERT INTO logs VALUES (?,?,?,?,?,?,?,?)")) {
+                        int batchCount = 0;
+                        LogEntry e;
+                        while ((e = logQueue.poll()) != null && batchCount < BATCH_SIZE) {
+                            queueSize.decrementAndGet();
+                            ps.setString(1, e.player);
+                            ps.setString(2, e.world);
+                            ps.setInt(3, e.x);
+                            ps.setInt(4, e.y);
+                            ps.setInt(5, e.z);
+                            ps.setString(6, e.oldB);
+                            ps.setString(7, e.newB);
+                            ps.setLong(8, e.time);
+                            ps.addBatch();
+                            batchCount++;
+                        }
+                        if (batchCount > 0) {
+                            ps.executeBatch();
+                            conn.commit();
+                        } else {
+                            break;
+                        }
+                    }
+                } catch (SQLException ex) {
+                    getLogger().log(Level.SEVERE, "Ошибка сброса очереди перед откатом", ex);
+                    break;
+                }
+            }
+            rewriteWal();
+        }
     }
 
     private String formatTime(long millis) {
