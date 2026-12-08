@@ -315,6 +315,7 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
     private void deserializeAndPlace(World world, int x, int y, int z, String raw) {
         try {
             if (raw == null || raw.isEmpty()) return;
+            if (isNonBlockRecord(raw)) return;
 
             if (raw.startsWith("NBT|")) {
                 String[] parts = raw.split("\\|", 3);
@@ -347,6 +348,10 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         BlockState state = world.getBlockAt(x, y, z).getState();
         state.setBlockData(data);
         state.update(true, false);
+    }
+
+    private static boolean isNonBlockRecord(String value) {
+        return value.startsWith("item:") || value.startsWith("entity:") || value.startsWith("hanging:");
     }
 
     private BlockData safeBlockData(String raw) {
@@ -766,16 +771,24 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                 b.getBlockData().getAsString(), "minecraft:air");
     }
 
-    // ==================== РАМКИ ====================
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onHangingBreak(HangingBreakEvent e) {
-        if (e.getEntity() instanceof Player p) {
-            Entity h = e.getEntity();
-            Location loc = h.getLocation();
-            addLog(p.getName(), loc.getWorld().getName(),
-                    loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(),
-                    "hanging:" + h.getType().name(), "minecraft:air");
+        Entity h = e.getEntity();
+        Location loc = h.getLocation();
+        if (loc.getWorld() == null) return;
+        String actor = (e instanceof HangingBreakByEntityEvent byEntity && byEntity.getRemover() != null)
+                ? resolveRemoverName(byEntity.getRemover())
+                : "Hanging:" + e.getCause().name();
+        addLog(actor, loc.getWorld().getName(),
+                loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(),
+                "hanging:" + h.getType().name(), "minecraft:air");
+    }
+
+    private String resolveRemoverName(Entity remover) {
+        if (remover instanceof Projectile proj && proj.getShooter() instanceof Entity shooter) {
+            return shooter.getName();
         }
+        return remover.getName();
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -821,23 +834,6 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         }
     }
 
-    // ==================== РОЛЛБЕК (ИСПРАВЛЕНО) ====================
-    /**
-     * Логика отката:
-     *  1. Берём для каждого блока самую РАННЮЮ запись в диапазоне времени.
-     *  2. Значение old_block из этой записи — это состояние блока ДО первого изменения.
-     *     Именно его и нужно восстановить.
-     *
-     *  Пример: игрок поставил TNT-сферу и взорвал её.
-     *     запись 1: old=air, new=tnt   (поставил)
-     *     запись 2: old=tnt, new=air   (взрыв)
-     *     Самый ранний old_block = air  → откат убирает TNT. ✓
-     *
-     *  Пример: игрок сломал алмазный блок и поставил камень.
-     *     запись 1: old=almaз, new=air  (сломал)
-     *     запись 2: old=air,   new=stone (поставил)
-     *     Самый ранний old_block = алмаз → откат возвращает алмаз. ✓
-     */
     private void handleRollback(Player p, int radiusChunks, long timeDelta) {
         final World world = p.getWorld();
         final long endTime = System.currentTimeMillis();
@@ -858,8 +854,8 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
 
         Bukkit.getAsyncScheduler().runNow(this, (task) -> {
             forceFlushComplete();
-            // ВАЖНО: берём MIN(time) и old_block из этой записи.
-            // В SQLite это делается через подзапрос.
+            String blockFilter = "AND old_block NOT LIKE 'item:%' AND old_block NOT LIKE 'entity:%' AND old_block NOT LIKE 'hanging:%' " +
+                    "AND new_block NOT LIKE 'item:%' AND new_block NOT LIKE 'entity:%' AND new_block NOT LIKE 'hanging:%' ";
             String query =
                     "SELECT l.x, l.y, l.z, l.old_block " +
                             "FROM logs l " +
@@ -868,10 +864,13 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                             "   FROM logs " +
                             "   WHERE world=? AND time > ? AND time <= ? " +
                             "   AND x BETWEEN ? AND ? AND z BETWEEN ? AND ? " +
+                            blockFilter +
                             "   GROUP BY x, y, z" +
                             ") sub ON l.x=sub.x AND l.y=sub.y AND l.z=sub.z AND l.time=sub.mt " +
                             "WHERE l.world=? AND l.time > ? AND l.time <= ? " +
-                            "AND l.x BETWEEN ? AND ? AND l.z BETWEEN ? AND ?";
+                            "AND l.x BETWEEN ? AND ? AND l.z BETWEEN ? AND ? " +
+                            "AND l.old_block NOT LIKE 'item:%' AND l.old_block NOT LIKE 'entity:%' AND l.old_block NOT LIKE 'hanging:%' " +
+                            "AND l.new_block NOT LIKE 'item:%' AND l.new_block NOT LIKE 'entity:%' AND l.new_block NOT LIKE 'hanging:%'";
 
             List<BlockChange> changes = new ArrayList<>();
 
