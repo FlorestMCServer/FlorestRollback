@@ -301,8 +301,10 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
 
         if (state instanceof Container container) {
             try {
-                ItemStack[] contents = container.getInventory().getContents();
-                String nbt = serializeInventory(contents);
+                Inventory inv = (state instanceof org.bukkit.block.Chest chest)
+                        ? chest.getBlockInventory()
+                        : container.getInventory();
+                String nbt = serializeInventory(inv.getContents());
                 return "NBT|" + base + "|" + nbt;
             } catch (Throwable t) {
                 return base;
@@ -332,7 +334,14 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
                 BlockState state = block.getState();
                 if (state instanceof Container container) {
                     ItemStack[] contents = deserializeInventory(parts[2]);
-                    container.getInventory().setContents(contents);
+                    Inventory targetInv = (state instanceof org.bukkit.block.Chest chest)
+                            ? chest.getBlockInventory()
+                            : container.getInventory();
+                    int size = targetInv.getSize();
+                    if (contents.length != size) {
+                        contents = Arrays.copyOf(contents, size);
+                    }
+                    targetInv.setContents(contents);
                     container.update(true, false);
                 }
             } else {
@@ -628,33 +637,31 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         }
     }
 
-    // ==================== КОНТЕЙНЕРЫ ====================
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryOpen(InventoryOpenEvent e) {
         if (!(e.getPlayer() instanceof Player p)) return;
-        if (!(e.getInventory().getHolder() instanceof Container container)) return;
-        Block b = container.getBlock();
-        openContainers.put(p.getUniqueId(), new ContainerSession(
-                b.getWorld().getName(), b.getX(), b.getY(), b.getZ(),
-                serializeBlock(b), p.getName()
-        ));
+        List<Block> blocks = resolveContainerBlocks(e.getInventory());
+        if (blocks.isEmpty()) return;
+
+        List<ContainerTarget> targets = new ArrayList<>(blocks.size());
+        for (Block b : blocks) {
+            targets.add(new ContainerTarget(
+                    b.getWorld().getName(), b.getX(), b.getY(), b.getZ(), serializeBlock(b)));
+        }
+        openContainers.put(p.getUniqueId(), new ContainerSession(p.getName(), targets));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInventoryClose(InventoryCloseEvent e) {
         if (!(e.getPlayer() instanceof Player p)) return;
         ContainerSession session = openContainers.remove(p.getUniqueId());
-        if (session == null) return;
+        if (session == null || !isEnabled()) return;
 
-        World world = Bukkit.getWorld(session.world);
-        if (world == null) return;
-        Block b = world.getBlockAt(session.x, session.y, session.z);
-        if (!(b.getState() instanceof Container)) return;
-
-        String current = serializeBlock(b);
-        if (!current.equals(session.snapshot)) {
-            addLog(p.getName(), session.world, session.x, session.y, session.z,
-                    session.snapshot, current);
+        for (ContainerTarget target : session.targets) {
+            World world = Bukkit.getWorld(target.world);
+            if (world == null) continue;
+            getServer().getRegionScheduler().execute(this, world, target.x >> 4, target.z >> 4,
+                    () -> captureContainerDelta(session.player, world, target));
         }
     }
 
@@ -669,23 +676,46 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
     }
 
     private void onInventoryClickInternal(HumanEntity who, Inventory inv) {
-        if (!(who instanceof Player p)) return;
-        if (!(inv.getHolder() instanceof Container container)) return;
+        if (!isEnabled() || !(who instanceof Player p)) return;
         ContainerSession session = openContainers.get(p.getUniqueId());
-        if (session == null) return;
+        if (session == null || resolveContainerBlocks(inv).isEmpty()) return;
 
-        Block b = container.getBlock();
+        for (ContainerTarget target : session.targets) {
+            World world = Bukkit.getWorld(target.world);
+            if (world == null) continue;
+            Location loc = new Location(world, target.x, target.y, target.z);
+            getServer().getRegionScheduler().runDelayed(this, loc,
+                    task -> captureContainerDelta(session.player, world, target), 1L);
+        }
+    }
 
-        Bukkit.getAsyncScheduler().runDelayed(this, (task) -> {
-            Block currentBlock = b.getWorld().getBlockAt(b.getX(), b.getY(), b.getZ());
-            if (!(currentBlock.getState() instanceof Container)) return;
-            String current = serializeBlock(currentBlock);
-            if (!current.equals(session.snapshot)) {
-                addLog(session.player, session.world, session.x, session.y, session.z,
-                        session.snapshot, current);
-                session.snapshot = current;
+    private void captureContainerDelta(String actor, World world, ContainerTarget target) {
+        Block block = world.getBlockAt(target.x, target.y, target.z);
+        if (!(block.getState() instanceof Container)) return;
+        String current = serializeBlock(block);
+        synchronized (target) {
+            if (!current.equals(target.snapshot)) {
+                addLog(actor, target.world, target.x, target.y, target.z, target.snapshot, current);
+                target.snapshot = current;
             }
-        }, 1, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private List<Block> resolveContainerBlocks(Inventory inv) {
+        if (inv.getHolder() instanceof DoubleChest dc) {
+            List<Block> blocks = new ArrayList<>(2);
+            if (dc.getLeftSide() instanceof Container left) {
+                blocks.add(left.getBlock());
+            }
+            if (dc.getRightSide() instanceof Container right) {
+                blocks.add(right.getBlock());
+            }
+            return blocks;
+        }
+        if (inv.getHolder() instanceof Container container) {
+            return List.of(container.getBlock());
+        }
+        return List.of();
     }
 
     // ==================== ПОРШНИ ====================
@@ -1202,17 +1232,27 @@ public final class FlorestRollback extends JavaPlugin implements Listener, Comma
         }
     }
 
-    private static class ContainerSession {
+    private static class ContainerTarget {
         final String world;
         final int x, y, z;
-        final String player;
         String snapshot;
 
-        ContainerSession(String world, int x, int y, int z, String snapshot, String player) {
+        ContainerTarget(String world, int x, int y, int z, String snapshot) {
             this.world = world;
-            this.x = x; this.y = y; this.z = z;
+            this.x = x;
+            this.y = y;
+            this.z = z;
             this.snapshot = snapshot;
+        }
+    }
+
+    private static class ContainerSession {
+        final String player;
+        final List<ContainerTarget> targets;
+
+        ContainerSession(String player, List<ContainerTarget> targets) {
             this.player = player;
+            this.targets = targets;
         }
     }
 
