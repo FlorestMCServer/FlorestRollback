@@ -20,4 +20,4 @@ rollback:
 messages:
   prefix: "§b§lFlorestRollback §8» "
   no-permission: "§cУ вас нет прав на это действие!"
-  reload: "§aКонфигурация успешно перезагружена."
+  reload: "§aКонфиг перезагружен."
