@@ -65,4 +65,5 @@ tasks.build {
 
 shadowJar {
     archiveClassifier.set('')
+    relocate 'com.zaxxer.hikari', 'ru.florestdev.florestRollback.libs.hikari'
 }
