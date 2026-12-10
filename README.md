@@ -15,11 +15,11 @@ Plugin on perfect rollback! better than CoreProtect for performance on Folia/oth
 <dependency>
 	    <groupId>com.github.FlorestMCServer</groupId>
 	    <artifactId>FlorestRollback</artifactId>
-	    <version>1.5</version>
+	    <version>1.6</version>
 		<scope>provided</scope>
 	</dependency>
 ```
 ---
 # Contributors
-FlorestDev, NullPointer-byte
+FlorestDev, NullPointer-byte, javaroot
 ---
