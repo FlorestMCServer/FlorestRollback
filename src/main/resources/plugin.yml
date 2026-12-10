@@ -1,10 +1,10 @@
 name: FlorestRollback
-version: '1.5'
+version: '1.6'
 main: ru.florestdev.florestRollback.FlorestRollback
 api-version: '1.21'
 prefix: FlorestRollback
 load: STARTUP
-authors: [ FlorestDev ]
+authors: [ FlorestDev, javaroot ]
 description: Private FlorestMC's plugin on Rollback (CP analog for Folia)
 softdepend: [WorldEdit]
 commands:
